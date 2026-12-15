@@ -1,45 +1,91 @@
-# Train Watcher (standalone)
+# Train Watcher
 
-> **Cloud + phone version:** `backend/` (Node + Postgres, deployed on Railway) watches 24/7 and `mobile/`
-> (Flutter, Android) lets you add watchers and rings your phone. See `backend/README.md`. Read-only:
-> it never holds or buys a seat. The rest of this file documents the original single-machine watcher in `src/`.
+> **Bangladesh Railway ticket availability watcher.** Polls the booking site's search API for the
+> routes you care about and sends a **Telegram** (and, in the cloud build, push) alert the moment
+> seats appear.
 
-BD Railway ticket **availability watcher**. `routes.json` er proti route API diye check kore,
-seat pele Telegram e alert pathay. Eta **read-only** — seat hold/book kore na; ticket kena
-official site e hate kore.
+![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=node.js&logoColor=white)
+![Flutter](https://img.shields.io/badge/Mobile-Flutter-02569B?logo=flutter&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/DB-PostgreSQL-4169E1?logo=postgresql&logoColor=white)
 
-Eta `train ticket 2` project er watcher ongsho-tar **shopurno alada copy** — nijer `src/`,
-nijer `node_modules/`, nijer `.env`, nijer `state/`. Oi project ta na thakleo eta cholbe.
-Seat-hold / auto-book ekhane **nei** — ei tool shudhu availability dekhe alert dey.
+**Read-only by design.** The watcher only *observes* seat availability — it never reserves, holds
+or buys a ticket, and it never solves a CAPTCHA or OTP for you. You still book by hand on the
+official site.
 
-## ⚠️ Duita ekshathe chalale account alada koro
+## Overview
 
-`.env` er `RAILWAY_USERNAME` ekhon **oi project er sathe ek-i**. Ek-i railway account diye
-duita watcher chalale duijon-i bar bar re-login korbe ar **eke oporer session token nosto
-korbe** — duitai fail korte thakbe.
+The repository holds several cooperating pieces, each usable on its own:
 
-Duita ekshathe chalate chaile ekhane **alada railway account** dao:
+| Component | Path | What it is |
+|---|---|---|
+| **Standalone watcher** | `src/` | Single-machine Node.js watcher. Reads `routes.json`, polls the search API, alerts over Telegram. No database. |
+| **Cloud backend** | `backend/` | Always-on Node + PostgreSQL service (API + scheduler) for 24/7 watching, deployed on Railway. Push + Telegram alerts. |
+| **Mobile app** | `mobile/` | Flutter (Android) client that pairs with the backend, lets you add watchers and rings your phone. |
+| **Holder worker** | `holder-worker/` | Optional separate service that keeps *the owner's own* seats held through a real Chrome (Cloudflare Turnstile blocks plain HTTP). |
 
-```
-RAILWAY_USERNAME=<onno ekta number>
-RAILWAY_PASSWORD=<tar password>
-```
+The standalone watcher and the cloud backend are independent: you can run just `src/` on a laptop or
+Raspberry Pi, or deploy `backend/` + `mobile/` for a phone-driven setup.
 
-## Setup
+## How it works
+
+- Each cycle checks **all** watched routes in parallel through the `search-trips-v2` endpoint — no
+  browser needed, so it is light. One search response already lists every train and every class for
+  a `(from, to, date)` pair, so watchers differing only by train share a single request.
+- Availability is treated as a single number (`online + counter`), because every ticket is sold
+  online and the counter holds no separate stock. Alerts are **edge-triggered**: you are notified on
+  the first sighting of seats and whenever the count changes, never for an unchanged result.
+- Prior state is persisted (`state/availability-state.json` for the standalone build; PostgreSQL for
+  the backend) so restarts don't re-fire alerts.
+- Sessions expire roughly every 12 hours and require a human check, so an occasional manual re-login
+  is expected. The watcher attempts a headless token refresh first (where the site provides a refresh
+  token) and warns before a session lapses rather than guessing.
+
+### `scanAllPairs`
+
+Setting `"scanAllPairs": true` on a route makes the watcher pull every station of that train from the
+`/train-routes` API and check each forward station pair — useful when, say, Dhaka→Chattogram is full
+but Dhaka→Cumilla is open.
+
+## Tech stack
+
+- **Node.js** (CommonJS, `>=22`) for the watcher, scheduler and holder worker
+- **Playwright** (full / `playwright-core`) to drive a real Chrome for login and seat holding
+- **Express 5** + **PostgreSQL** (`pg`) for the cloud backend
+- **Flutter** (Dart SDK `^3.10`) for the Android app
+- **Telegram Bot API** and **Firebase Cloud Messaging** (`google-auth-library`) for alerts
+
+## Getting started (standalone watcher)
+
+### Prerequisites
+
+- Node.js 22+
+- A Chrome/Chromium binary (for the one-time login flow)
+- A Telegram bot token and chat ID
+- A Bangladesh Railway (Shohoz) account used **only** for watching
+
+### Installation
 
 ```bash
-cd /home/afridi/Documents/train-watcher
-PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install     # ekbar (already kora)
+git clone https://github.com/epsilonnotpstu/train-watcher.git
+cd train-watcher
+PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install
+cp .env.example .env     # then fill it in
 ```
 
-`.env` e `RAILWAY_SESSION_COOKIES=` khali rakha ache — prothom bar chalale eta nijei browser
-khule login kore niye `.env` e likhe debe. Ba hate kore ekbar:
+### Configuration
 
-```bash
-npm run relogin
-```
+All options are documented with comments in [`.env.example`](.env.example). The most commonly used:
 
-`routes.json` e ja ja dekhte chao:
+| Variable | Meaning |
+|---|---|
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Where alerts are sent |
+| `POLL_INTERVAL_SECONDS` | Gap between cycles (default 15; keep it reasonable) |
+| `SCAN_CONCURRENCY` | Requests in flight at once (default 2 — start low) |
+| `SCAN_JITTER_MS` | Random pre-request stagger (default 120) |
+| `RAILWAY_USERNAME` / `RAILWAY_PASSWORD` | The watcher account |
+| `BROWSER_EXECUTABLE_PATH` | Path to Chrome/Chromium (e.g. `/usr/bin/chromium` on a Pi) |
+
+Routes to watch live in `routes.json`:
 
 ```json
 [
@@ -48,38 +94,25 @@ npm run relogin
 ]
 ```
 
-City/train nam site er motoi likhbe (`Chattogram`, `TURNA (741)`), URL-encoded na.
-Bhul nam ba mora tarikh dile watcher **shuru-tei** bole debe (handshake_data er
-260 city / 148 train er talika theke milie dekhe).
+Write city and train names exactly as the site shows them (`Chattogram`, `TURNA (741)`), not
+URL-encoded. Invalid names or dead dates are caught at start-up against the handshake catalog.
 
-### Puro train ek shathe dekha
+`RAILWAY_SESSION_COOKIES=` is left blank; the first run opens a browser, logs in and writes it back.
+You can also prime it manually with `npm run relogin`.
 
-`"scanAllPairs": true` dile watcher `/train-routes` API theke oi train er **shob
-station** ene niye protita forward station-jora check kore — 9 stoppage mane 36 jora:
+### Running
 
-```json
-[
-  { "from": "Dhaka", "to": "Chattogram", "date": "07-Aug-2026",
-    "train": "TURNA (742)", "class": "S_CHAIR", "scanAllPairs": true }
-]
-```
-
-Kaje lage jokhon Dhaka->Chattogram faka nei kintu Dhaka->Cumilla ache.
-
-## Chalano
-
-| Command | Kaj |
+| Command | Purpose |
 |---|---|
-| `npm run watch` | ononto watcher — proti `POLL_INTERVAL_SECONDS` e ek ta route check |
-| `npm run logs` | running watcher-er live log dekha; Ctrl+C dile sudhu log view bondho hoy |
-| `npm run check-once` | ek cycle cheek kore ber hoye jay (setup test korar jonno) |
-| `npm run relogin` | watcher account abar login — Chrome khole, refresh token-o dhore rakhe |
-| `npm run refresh` | refresh token diye token nobayon (Chrome chhara, ek second) |
-| `npm run discover` | Sohoz API te ki ki ache ta ber kore (shudhu pora) |
-| `npm run test-telegram` | Telegram bot/chat thik ache kina dekhe |
-| `npm run location -- "TURNA (741)"` | BR Explorer API diye live train location dekhay |
+| `npm run watch` | Run the watcher continuously |
+| `npm run check-once` | Run one cycle and exit (handy for testing setup) |
+| `npm run relogin` | Re-login the watcher account (opens Chrome, keeps the refresh token) |
+| `npm run refresh` | Renew the token via refresh token (no browser) |
+| `npm run test-telegram` | Verify the bot/chat configuration |
+| `npm run location -- "TURNA (741)"` | Show live train location via the BR Explorer API |
+| `npm run logs` | Tail the running watcher's log |
 
-Always-on:
+Run it always-on with systemd:
 
 ```bash
 sudo cp deploy/train-watcher.service /etc/systemd/system/
@@ -87,80 +120,71 @@ sudo systemctl daemon-reload && sudo systemctl enable --now train-watcher
 journalctl -u train-watcher -f
 ```
 
-## Kivabe kaj kore
+> **Running two watchers on one account breaks both.** Each re-login invalidates the other's session
+> token. If you need two, give each its own Railway account (`RAILWAY_USERNAME` / `RAILWAY_PASSWORD`).
 
-- Proti tick e **shob** route ek shathe (parallel) `search-trips-v2` API diye check kore —
-  **browser lage na**, tai halka. `scanAllPairs` thakle station-jora gulo-o kholе ney.
-- Ek hit e oi jora + tarikh er **shob train, shob class** ase — tai class-prati alada hit lage na.
-- Seat 0 theke beshi hole ar sonkha bodlale Telegram notification jay
-  (`state/availability-state.json` e ager obostha rakha thake).
-- **Online bonam counter:** `seat_counts` e `is_divided: true` — Railway protita class ke
-  online quota ar counter quota te bhag kore. Online-ta-i shudhu ei site theke kena jay,
-  tai alert `online` dhore hoy (counter ta pashe tothyo hishebe dekhay).
-- Token expire hobar 30 min age **age refresh token diye** nobayon korar cheshta kore
-  (`POST train-iam.shohoz.com/connect/token`) — Chrome lage na. Refresh token na thakle ba
-  fail korle tokhon browser re-login e fallback kore. Duitai fail hole Telegram e alert
-  (6 ghontay ek bar er beshi na).
+## Cloud backend & mobile app
 
-## Config
+The always-on deployment is documented in **[`backend/README.md`](backend/README.md)** (Railway +
+PostgreSQL + Firebase push, device pairing, operations). The Flutter client lives in
+[`mobile/`](mobile/). Keep the backend at **one replica** so the request rate against the booking
+site is not doubled.
 
-Sob option `.env.example` e comment soho ache. Beshi byabohrito:
+## Rate limiting — be careful
 
-| Var | Ki |
-|---|---|
-| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | alert kothay jabe |
-| `POLL_INTERVAL_SECONDS` | duita cycle er majher biroti (default 15) |
-| `SCAN_CONCURRENCY` | ek shathe koyta request (default 2 — **kom theke shuru koro**) |
-| `SCAN_JITTER_MS` | proti request er age eloprithibi biroti (default 120) |
-| `RAILWAY_USERNAME` / `RAILWAY_PASSWORD` | watcher account (A) |
-| `BROWSER_EXECUTABLE_PATH` | Pi te `/usr/bin/chromium` |
+Every request carries the **same** `x-device-id` / `x-device-key`, so the server sees a single
+device. The real limit is undocumented, so:
 
-## Ei folder e ja ache
-
-```
-src/index.js         watcher loop, session nobayon, parallel scan, Telegram alert
-src/checker.js       ek route check + notification
-src/api-client.js    search-trips-v2 + train-routes API call
-src/scanner.js       route -> station-jora kholа, bounded parallel pool, 429 backoff
-src/catalog.js       handshake_data theke city/train/class/tarikh jachai
-src/token-refresh.js Chrome chhara token nobayon (/connect/token)
-src/session.js       .env er session blob read/write, JWT expiry
-src/relogin.js       watcher account (A) re-login CLI
-src/browser.js       plain Chrome spawn + CDP attach (Turnstile er jonno)
-src/login.js         shared login routine (Turnstile wait)
-src/telegram.js      Bot API
-src/helpers.js       sleep / log
-src/config.js        .env + routes.json load
-discover.js          Sohoz API reverse-engineering (shudhu pora)
-```
-
-## Rate limit — sabdhan
-
-Prottekta request-e **ek-i** `x-device-id` / `x-device-key` jay, tai server er chokhe eta
-ekta-i device. Asol limit ta amra mapte pari ni. Tai:
-
-- `SCAN_CONCURRENCY=2` diye shuru koro, `journalctl -u train-watcher -f` e `429` dekho
-- koyek ghonta 0 ta 429 dekhle dhape dhape 4 -> 6 e barao
-- ঝুঁki-r kром: 429 (samoyik) -> device key ban (re-login lagbe) -> account block (shobcheye kharap)
-
-429 pele scanner **puro batch** thamiye `Retry-After` mene opekkha kore.
+- Start with `SCAN_CONCURRENCY=2` and watch the logs for `429`.
+- Only raise it gradually after sustained clean runs.
+- On a `429` the scanner pauses the whole batch and honours `Retry-After`. The escalation risk runs
+  `429` (temporary) → device-key ban (needs re-login) → account block (worst case).
 
 ## Live train location
-
-BR Explorer/SUNCROPS app-er live tracking API diye train-er current location dekha jay:
 
 ```bash
 npm run location -- "TURNA (741)"
 npm run location -- "741"
-npm run location -- "turna"   # saved handshake catalog thakle match korbe
 ```
 
-`.env` e BR Explorer account info lagbe:
+Requires BR Explorer account details in `.env` (`BREX_PHONE`, `BREX_UID`, `BREX_UPASS`). Output
+includes a readable status, coordinates, a Google Maps link, and speed/delay/last-update info.
 
-```bash
-BREX_PHONE=01xxxxxxxxx
-BREX_UID=your_brex_user_id
-BREX_UPASS=your_brex_password_or_api_password
+## Project structure
+
+```
+train-watcher/
+├── src/                 standalone watcher (loop, session renewal, parallel scan, Telegram)
+│   ├── index.js         watcher loop
+│   ├── checker.js       per-route check + notification
+│   ├── api-client.js    search-trips-v2 + train-routes calls
+│   ├── scanner.js       station-pair expansion, bounded pool, 429 backoff
+│   ├── catalog.js       city/train/class/date validation
+│   └── ...
+├── backend/             always-on Node + PostgreSQL service (Railway)
+├── mobile/              Flutter Android client
+├── holder-worker/       optional Chrome-based seat holder
+├── deploy/              systemd unit
+├── routes.json          routes to watch
+└── .env.example         documented configuration
 ```
 
-Output-e readable status, lat/lon, Google Maps link, speed/delay/last update thakbe.
+## Notes
+
+- The project is for personal use with your own account. Keep request volume modest.
+- `discover*.js` are ad-hoc API exploration scripts kept for reference; they are not part of the
+  watcher runtime.
+
+## Contributing
+
+Issues and pull requests are welcome. The backend and holder worker ship with test suites
+(`npm test` in `backend/` and `holder-worker/`); please keep them green.
+
+## License
+
+Released under the ISC License (see `package.json`).
+
+## Author
+
+**Md. Afridi Alom Pranto** — Patuakhali Science and Technology University (PSTU), Bangladesh
+GitHub: [@epsilonnotpstu](https://github.com/epsilonnotpstu)
